@@ -94,35 +94,41 @@ class CollectMetrics : CliktCommand(help = "Collect engineering metrics and push
         val meter: Meter? = sdkMeterProvider?.get("engineering.metrics")
 
         var failed = false
+        fun runProvider(label: String, block: () -> Unit) {
+            try {
+                block()
+            } catch (e: Exception) {
+                echo("Error collecting $label metrics: ${e.message}")
+                e.printStackTrace()
+                failed = true
+            }
+        }
+
         try {
             // 3. Collect metrics from different sources
             if (shouldCollect("github")) {
                 echo("Collecting GitHub metrics...")
-                collectGithubMetrics(meter)
+                runProvider("GitHub") { collectGithubMetrics(meter) }
             }
 
             if (shouldCollect("cursor")) {
                 echo("Collecting Cursor metrics...")
-                collectCursorMetrics(meter)
+                runProvider("Cursor") { collectCursorMetrics(meter) }
             }
 
             if (shouldCollect("builder")) {
                 echo("Collecting Builder.io Fusion metrics...")
-                collectBuilderMetrics(meter)
+                runProvider("Builder.io Fusion") { collectBuilderMetrics(meter) }
             }
 
             if (shouldCollect("claude")) {
                 echo("Collecting Claude usage metrics...")
-                collectClaudeMetrics(meter)
+                runProvider("Claude") { collectClaudeMetrics(meter) }
             }
 
-            echo("All metrics collected successfully.")
-
-        } catch (e: Exception) {
-            echo("Error collecting metrics: ${e.message}")
-            e.printStackTrace()
-            // Fail the run (after the finally block flushes) so CI doesn't report a broken collection as success.
-            failed = true
+            if (!failed) {
+                echo("All metrics collected successfully.")
+            }
         } finally {
             // 4. Force Flush / Shutdown - skip in dry-run mode
             if (!dryRun && sdkMeterProvider != null) {
@@ -550,9 +556,6 @@ class CollectMetrics : CliktCommand(help = "Collect engineering metrics and push
                     publishCursorSpendMetrics(meter!!, spendStats)
                 }
             }
-        } catch (e: Exception) {
-            echo("Error collecting Cursor metrics: ${e.message}")
-            e.printStackTrace()
         } finally {
             cursorApi.close()
         }
@@ -738,9 +741,6 @@ class CollectMetrics : CliktCommand(help = "Collect engineering metrics and push
                     publishBuilderMetrics(meter!!, userStats)
                 }
             }
-        } catch (e: Exception) {
-            echo("Error collecting Builder.io Fusion metrics: ${e.message}")
-            e.printStackTrace()
         } finally {
             builderApi.close()
         }
@@ -926,9 +926,6 @@ class CollectMetrics : CliktCommand(help = "Collect engineering metrics and push
                     publishClaudeMetrics(meter!!, userStats)
                 }
             }
-        } catch (e: Exception) {
-            echo("Error collecting Claude metrics: ${e.message}")
-            e.printStackTrace()
         } finally {
             codeApi.close()
             enterpriseApi.close()

@@ -24,15 +24,17 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
+private val githubJson = Json {
+    prettyPrint = true
+    isLenient = true
+    ignoreUnknownKeys = true
+}
+
 fun createGitHubClient(): HttpClient {
     val token = Settings().getString(KEY_GITHUB_DEFAULT, "")
     return HttpClient(OkHttp) {
         install(ContentNegotiation) {
-            json(Json {
-                prettyPrint = true
-                isLenient = true
-                ignoreUnknownKeys = true
-            })
+            json(githubJson)
         }
 
         install(Logging) {
@@ -92,7 +94,16 @@ class GitHubApi {
     data class GraphQLRequest(val query: String)
 
     @Serializable
-    data class GraphQLResponse<T>(val data: T)
+    data class GraphQLError(
+        val message: String = "",
+        val type: String? = null
+    )
+
+    @Serializable
+    data class GraphQLResponse<T>(
+        val data: T? = null,
+        val errors: List<GraphQLError>? = null
+    )
 
     private fun parseRepoUrlRegex(url: String): Pair<String, String> {
         val parts = url.removePrefix("https://api.github.com/").split("/")
@@ -107,7 +118,7 @@ class GitHubApi {
         includeReviews: Boolean = false,
         includeComments: Boolean = false,
         includeBodies: Boolean = true
-    ): List<GraphQLResponse<Map<String, Map<String, GraphQLPullRequestNode>>>> = coroutineScope {
+    ): List<GraphQLResponse<Map<String, Map<String, GraphQLPullRequestNode?>>>> = coroutineScope {
 
         prs.groupBy { it.repositoryUrl }.map { (repoUrl, repoPrs) ->
             val (org, repoName) = parseRepoUrlRegex(repoUrl)
@@ -122,23 +133,73 @@ class GitHubApi {
         includeReviews: Boolean,
         includeComments: Boolean,
         includeBodies: Boolean
-    ): List<GraphQLResponse<Map<String, Map<String, GraphQLPullRequestNode>>>> {
+    ): List<GraphQLResponse<Map<String, Map<String, GraphQLPullRequestNode?>>>> {
         val prQueries = prs.mapIndexed { index, pr ->
             "pullRequest${index + 1}: pullRequest(number: ${pr.number}) { number additions deletions changedFiles totalCommentsCount title author { login } url ${if (includeComments) comments(includeBodies) else ""} ${if (includeComments) reviewThreads else ""} ${if (includeReviews) reviews(includeBodies) else ""} }"
         }.joinToString("\n")
         val query = "query { repo1: repository(owner:\"$org\", name: \"$repoName\") { \n $prQueries \n} }"
 
         var rateLimitAttempts = 0
+        var transientAttempts = 0
         while (true) {
             val response = client.post("/graphql") {
                 contentType(ContentType.Application.Json)
                 setBody(GraphQLRequest(query))
             }
-            if (response.status.isSuccess()) {
-                if (response.headers["x-ratelimit-remaining"] == "0") delay(rateLimitWaitMillis(response))
-                return listOf(response.body())
-            }
             val body = response.bodyAsText()
+            if (response.status.isSuccess()) {
+                val parsed = runCatching {
+                    githubJson.decodeFromString<GraphQLResponse<Map<String, Map<String, GraphQLPullRequestNode?>>>>(body)
+                }.getOrNull()
+
+                if (parsed == null) {
+                    if (prs.size > 1) {
+                        val half = prs.size / 2
+                        return fetchRepoPrDetails(org, repoName, prs.take(half), includeReviews, includeComments, includeBodies) +
+                            fetchRepoPrDetails(org, repoName, prs.drop(half), includeReviews, includeComments, includeBodies)
+                    }
+                    if (transientAttempts < 3) {
+                        transientAttempts++
+                        delay(5_000L * transientAttempts)
+                        continue
+                    }
+                    error("PR details returned non-JSON response for $org/$repoName PRs ${prs.map { it.number }}: ${response.status} ${body.take(500)}")
+                }
+
+                val errors = parsed.errors.orEmpty()
+                val graphqlRateLimited = errors.any {
+                    it.type.equals("RATE_LIMITED", ignoreCase = true) ||
+                        it.message.contains("rate limit", ignoreCase = true)
+                }
+                if (graphqlRateLimited && rateLimitAttempts < 5) {
+                    rateLimitAttempts++
+                    delay(rateLimitWaitMillis(response))
+                    continue
+                }
+
+                val hasTransientGraphqlError = errors.any {
+                    it.message.contains("timeout", ignoreCase = true) ||
+                        it.message.contains("something went wrong", ignoreCase = true)
+                }
+                if (parsed.data == null || hasTransientGraphqlError) {
+                    if (prs.size > 1) {
+                        val half = prs.size / 2
+                        return fetchRepoPrDetails(org, repoName, prs.take(half), includeReviews, includeComments, includeBodies) +
+                            fetchRepoPrDetails(org, repoName, prs.drop(half), includeReviews, includeComments, includeBodies)
+                    }
+                    if (parsed.data == null && transientAttempts < 3) {
+                        transientAttempts++
+                        delay(5_000L * transientAttempts)
+                        continue
+                    }
+                    if (parsed.data == null) {
+                        error("PR details GraphQL error for $org/$repoName PRs ${prs.map { it.number }}: ${errors.joinToString { it.message }.ifBlank { body.take(500) }}")
+                    }
+                }
+
+                if (response.headers["x-ratelimit-remaining"] == "0") delay(rateLimitWaitMillis(response))
+                return listOf(parsed)
+            }
             val rateLimited = (response.status == HttpStatusCode.Forbidden || response.status == HttpStatusCode.TooManyRequests) &&
                 (response.headers["x-ratelimit-remaining"] == "0" || body.contains("rate limit", ignoreCase = true))
             if (rateLimited && rateLimitAttempts < 5) {
@@ -147,10 +208,17 @@ class GitHubApi {
                 continue
             }
             // GitHub's GraphQL API returns 502 when a query is too expensive to finish in time, so retry in smaller pieces.
-            if (response.status.value in 500..599 && prs.size > 1) {
-                val half = prs.size / 2
-                return fetchRepoPrDetails(org, repoName, prs.take(half), includeReviews, includeComments, includeBodies) +
-                    fetchRepoPrDetails(org, repoName, prs.drop(half), includeReviews, includeComments, includeBodies)
+            if (response.status.value in 500..599) {
+                if (prs.size > 1) {
+                    val half = prs.size / 2
+                    return fetchRepoPrDetails(org, repoName, prs.take(half), includeReviews, includeComments, includeBodies) +
+                        fetchRepoPrDetails(org, repoName, prs.drop(half), includeReviews, includeComments, includeBodies)
+                }
+                if (transientAttempts < 3) {
+                    transientAttempts++
+                    delay(5_000L * transientAttempts)
+                    continue
+                }
             }
             error("PR details request failed for $org/$repoName PRs ${prs.map { it.number }}: ${response.status} ${body.take(500)}")
         }

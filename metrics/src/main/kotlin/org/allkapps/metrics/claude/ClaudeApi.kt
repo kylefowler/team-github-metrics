@@ -8,6 +8,7 @@ import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.plugins.logging.*
 import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.datetime.*
@@ -336,6 +337,19 @@ private fun buildHttpClient(apiKey: String): HttpClient = HttpClient(OkHttp) {
         json(Json { prettyPrint = true; isLenient = true; ignoreUnknownKeys = true })
     }
     install(Logging) { logger = Logger.DEFAULT; level = LogLevel.NONE }
+    install(HttpTimeout) {
+        connectTimeoutMillis = 30_000
+        socketTimeoutMillis = 120_000
+        requestTimeoutMillis = 300_000
+    }
+    install(HttpRequestRetry) {
+        maxRetries = 4
+        retryOnExceptionIf { _, cause -> cause is HttpRequestTimeoutException || cause is java.io.IOException }
+        retryIf { _, response ->
+            response.status.value in 500..599 || response.status == HttpStatusCode.TooManyRequests
+        }
+        exponentialDelay(base = 2.0, maxDelayMs = 60_000, respectRetryAfterHeader = true)
+    }
     defaultRequest {
         url { protocol = URLProtocol.HTTPS; host = "api.anthropic.com" }
         headers {
@@ -366,11 +380,15 @@ class ClaudeApi {
         var hasMore = true
 
         while (hasMore) {
-            val response = client.get("/v1/organizations/usage_report/claude_code") {
+            val httpResponse = client.get("/v1/organizations/usage_report/claude_code") {
                 parameter("starting_at", startDate.toString())
                 parameter("limit", 1000)
                 if (nextPage != null) parameter("next_page", nextPage)
-            }.body<ClaudeUsageResponse>()
+            }
+            if (!httpResponse.status.isSuccess()) {
+                error("Claude Code usage report request failed: ${httpResponse.status} ${httpResponse.bodyAsText().take(500)}")
+            }
+            val response = httpResponse.body<ClaudeUsageResponse>()
 
             allEntries.addAll(response.data)
             hasMore = response.hasMore
@@ -408,8 +426,9 @@ class ClaudeEnterpriseApi {
                 if (nextPage != null) parameter("page", nextPage)
             }
             if (!httpResponse.status.isSuccess()) {
-                // Silently skip — most likely a 400 for a date that is too recent
-                break
+                // 400/404 can occur for dates too recent (Enterprise data has a 3-day delay).
+                if (httpResponse.status == HttpStatusCode.BadRequest || httpResponse.status == HttpStatusCode.NotFound) break
+                error("Claude Enterprise analytics/users request failed for $date: ${httpResponse.status} ${httpResponse.bodyAsText().take(500)}")
             }
             val response = httpResponse.body<EnterpriseUsersResponse>()
             allEntries.addAll(response.data)
@@ -460,7 +479,10 @@ class ClaudeEnterpriseApi {
                     parameter("limit", 1000)
                     if (nextPage != null) parameter("page", nextPage)
                 }
-                if (!httpResponse.status.isSuccess()) break
+                if (!httpResponse.status.isSuccess()) {
+                    if (httpResponse.status == HttpStatusCode.BadRequest || httpResponse.status == HttpStatusCode.NotFound) break
+                    error("Claude Enterprise user_usage_report request failed: ${httpResponse.status} ${httpResponse.bodyAsText().take(500)}")
+                }
                 val response = httpResponse.body<UserUsageReportResponse>()
                 all.addAll(response.data)
                 hasMore = response.hasMore
@@ -491,7 +513,10 @@ class ClaudeEnterpriseApi {
                     parameter("limit", 1000)
                     if (nextPage != null) parameter("page", nextPage)
                 }
-                if (!httpResponse.status.isSuccess()) break
+                if (!httpResponse.status.isSuccess()) {
+                    if (httpResponse.status == HttpStatusCode.BadRequest || httpResponse.status == HttpStatusCode.NotFound) break
+                    error("Claude Enterprise user_cost_report request failed: ${httpResponse.status} ${httpResponse.bodyAsText().take(500)}")
+                }
                 val response = httpResponse.body<UserCostReportResponse>()
                 all.addAll(response.data)
                 hasMore = response.hasMore

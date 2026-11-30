@@ -188,7 +188,7 @@ class Github : CliktCommand() {
                 val detailUpdate = if (fullDetails) {
                     val prDetails = allPRs.chunked(10).flatMap { chunk ->
                         githubApi.prDetails(chunk, fetchReviewsInDetail, fetchCommentsInDetail, includeBodies).flatMap { req ->
-                            req.data.values.flatMap { repo -> repo.values }
+                            req.data?.values.orEmpty().flatMap { repo -> repo.values.filterNotNull() }
                         }
                     }.associateBy { pr -> pr.url }
                     allPRs.map { it.copy(moreDetails = prDetails[it.htmlUrl]) }

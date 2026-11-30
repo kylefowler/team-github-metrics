@@ -8,6 +8,7 @@ import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.plugins.logging.*
 import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.datetime.*
@@ -83,6 +84,21 @@ fun createCursorClient(): HttpClient {
             level = LogLevel.NONE
         }
 
+        install(HttpTimeout) {
+            connectTimeoutMillis = 30_000
+            socketTimeoutMillis = 120_000
+            requestTimeoutMillis = 300_000
+        }
+
+        install(HttpRequestRetry) {
+            maxRetries = 4
+            retryOnExceptionIf { _, cause -> cause is HttpRequestTimeoutException || cause is java.io.IOException }
+            retryIf { _, response ->
+                response.status.value in 500..599 || response.status == HttpStatusCode.TooManyRequests
+            }
+            exponentialDelay(base = 2.0, maxDelayMs = 60_000, respectRetryAfterHeader = true)
+        }
+
         defaultRequest {
             url {
                 protocol = URLProtocol.HTTPS
@@ -115,12 +131,16 @@ class CursorApi {
         val endTimestamp = endDate.atStartOfDayIn(TimeZone.UTC)
             .toEpochMilliseconds()
 
-        return client.post("/teams/daily-usage-data") {
+        val response = client.post("/teams/daily-usage-data") {
             setBody(DailyUsageRequest(
                 startDate = startTimestamp,
                 endDate = endTimestamp
             ))
-        }.body<DailyUsageResponse>()
+        }
+        if (!response.status.isSuccess()) {
+            error("Cursor daily usage request failed: ${response.status} ${response.bodyAsText().take(500)}")
+        }
+        return response.body()
     }
 
     /**
@@ -132,9 +152,13 @@ class CursorApi {
         var meta: TeamSpendResponse
 
         do {
-            meta = client.post("/teams/spend") {
+            val response = client.post("/teams/spend") {
                 setBody(TeamSpendRequest(page = page, pageSize = 100))
-            }.body<TeamSpendResponse>()
+            }
+            if (!response.status.isSuccess()) {
+                error("Cursor spend request failed (page $page): ${response.status} ${response.bodyAsText().take(500)}")
+            }
+            meta = response.body()
 
             allMembers.addAll(meta.teamMemberSpend)
             page++

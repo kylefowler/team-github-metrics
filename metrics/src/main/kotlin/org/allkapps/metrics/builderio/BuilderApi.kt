@@ -8,6 +8,7 @@ import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.plugins.logging.*
 import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.datetime.*
@@ -69,6 +70,21 @@ fun createBuilderClient(): HttpClient {
             level = LogLevel.NONE
         }
 
+        install(HttpTimeout) {
+            connectTimeoutMillis = 30_000
+            socketTimeoutMillis = 120_000
+            requestTimeoutMillis = 300_000
+        }
+
+        install(HttpRequestRetry) {
+            maxRetries = 4
+            retryOnExceptionIf { _, cause -> cause is HttpRequestTimeoutException || cause is java.io.IOException }
+            retryIf { _, response ->
+                response.status.value in 500..599 || response.status == HttpStatusCode.TooManyRequests
+            }
+            exponentialDelay(base = 2.0, maxDelayMs = 60_000, respectRetryAfterHeader = true)
+        }
+
         defaultRequest {
             url {
                 protocol = URLProtocol.HTTPS
@@ -99,11 +115,15 @@ class BuilderApi {
         startDate: String,
         endDate: String
     ): OrganizationMetricsResponse {
-        return client.get("/api/v1/orgs/fusion/users") {
+        val response = client.get("/api/v1/orgs/fusion/users") {
             parameter("startDate", startDate)
             parameter("endDate", endDate)
             parameter("granularity", "day")
-        }.body()
+        }
+        if (!response.status.isSuccess()) {
+            error("Builder.io Fusion metrics request failed: ${response.status} ${response.bodyAsText().take(500)}")
+        }
+        return response.body()
     }
 
     /**
