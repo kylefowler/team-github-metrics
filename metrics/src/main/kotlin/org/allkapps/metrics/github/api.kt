@@ -119,10 +119,15 @@ class GitHubApi {
         includeComments: Boolean = false,
         includeBodies: Boolean = true
     ): List<GraphQLResponse<Map<String, Map<String, GraphQLPullRequestNode?>>>> = coroutineScope {
-
-        prs.groupBy { it.repositoryUrl }.map { (repoUrl, repoPrs) ->
+        prs.groupBy { it.repositoryUrl }.flatMap { (repoUrl, repoPrs) ->
             val (org, repoName) = parseRepoUrlRegex(repoUrl)
-            async { graphqlPermits.withPermit { fetchRepoPrDetails(org, repoName, repoPrs, includeReviews, includeComments, includeBodies) } }
+            repoPrs.chunked(PR_DETAIL_BATCH_SIZE).map { batch ->
+                async {
+                    graphqlPermits.withPermit {
+                        fetchRepoPrDetails(org, repoName, batch, includeReviews, includeComments, includeBodies)
+                    }
+                }
+            }
         }.awaitAll().flatten()
     }
 
@@ -135,7 +140,7 @@ class GitHubApi {
         includeBodies: Boolean
     ): List<GraphQLResponse<Map<String, Map<String, GraphQLPullRequestNode?>>>> {
         val prQueries = prs.mapIndexed { index, pr ->
-            "pullRequest${index + 1}: pullRequest(number: ${pr.number}) { number additions deletions changedFiles totalCommentsCount title author { login } url ${if (includeComments) comments(includeBodies) else ""} ${if (includeComments) reviewThreads else ""} ${if (includeReviews) reviews(includeBodies) else ""} }"
+            "pullRequest${index + 1}: pullRequest(number: ${pr.number}) { number additions deletions changedFiles totalCommentsCount title author { login } url ${if (includeComments) comments(includeBodies) else ""} ${if (includeComments) reviewThreads(includeBodies) else ""} ${if (includeReviews) reviews(includeBodies) else ""} }"
         }.joinToString("\n")
         val query = "query { repo1: repository(owner:\"$org\", name: \"$repoName\") { \n $prQueries \n} }"
 
@@ -233,8 +238,10 @@ class GitHubApi {
         perPage: Int = 100,
         mergedOnly: Boolean = false,
         endDate: LocalDate? = null,
-        repo: String? = null
+        repo: String? = null,
+        skipUsers: Set<String> = emptySet()
     ): HttpResponse {
+        val normalizedSkipped = skipUsers.map { it.lowercase() }.toSet()
         val queryTerms = mutableListOf<String>().apply {
             add("is:pr")
             if (org != null && repo == null) {
@@ -245,12 +252,18 @@ class GitHubApi {
             }
             if (team != null && org != null && author == null) {
                 val teamMembers = getTeamMembers(org, team)
+                    .filterNot { it.login.lowercase() in normalizedSkipped }
                 teamMembers.forEach {
                     add("author:${it.login}")
                 }
             }
             if (author != null) {
                 add("author:$author")
+            }
+            if (team == null && author == null) {
+                normalizedSkipped.forEach { skipped ->
+                    add("-author:$skipped")
+                }
             }
 
             val createdOrMerged = if (mergedOnly) "merged" else "created"
@@ -291,8 +304,21 @@ class GitHubApi {
         endDate: LocalDate,
         perPage: Int = 100,
         mergedOnly: Boolean = false,
-        repo: String? = null
+        repo: String? = null,
+        skipUsers: Set<String> = emptySet()
     ): List<GitHubIssue> {
+        val normalizedSkipped = skipUsers.map { it.lowercase() }.toSet()
+        if (author != null && author.lowercase() in normalizedSkipped) {
+            return emptyList()
+        }
+        if (team != null && org != null && author == null) {
+            val remainingMembers = getTeamMembers(org, team)
+                .filterNot { it.login.lowercase() in normalizedSkipped }
+            if (remainingMembers.isEmpty()) {
+                return emptyList()
+            }
+        }
+
         val results = LinkedHashMap<String, GitHubIssue>()
         var expected = 0
 
@@ -300,7 +326,18 @@ class GitHubApi {
             var incompleteAttempts = 0
             var rateLimitAttempts = 0
             while (true) {
-                val response = searchPRs(org, team = team, author = author, startDate = start, endDate = end, page = page, perPage = perPage, mergedOnly = mergedOnly, repo = repo)
+                val response = searchPRs(
+                    org,
+                    team = team,
+                    author = author,
+                    startDate = start,
+                    endDate = end,
+                    page = page,
+                    perPage = perPage,
+                    mergedOnly = mergedOnly,
+                    repo = repo,
+                    skipUsers = skipUsers
+                )
                 // Error bodies would otherwise deserialize into an empty result and silently drop the page.
                 if (!response.status.isSuccess()) {
                     val body = response.bodyAsText()
@@ -396,6 +433,7 @@ class GitHubApi {
 
     companion object {
         private const val SEARCH_RESULT_CAP = 1000
+        private const val PR_DETAIL_BATCH_SIZE = 10
 
         internal fun comments(includeBody: Boolean = true) = """
             comments(first: 100) {
@@ -422,18 +460,16 @@ class GitHubApi {
       }
         """.trimIndent()
 
-        internal val reviewThreads = """
-            reviewThreads(first: 50) {
+        internal fun reviewThreads(includeBody: Boolean = true) = """
+            reviewThreads(first: 20) {
         nodes {
               comments(first: 10) {
                 nodes {
-                  id
                   author {
                     login
                   }
-                  body
+                  ${if (includeBody) "id\nbody\nbodyText" else ""}
                   createdAt
-                  bodyText
                 }
               }
             }

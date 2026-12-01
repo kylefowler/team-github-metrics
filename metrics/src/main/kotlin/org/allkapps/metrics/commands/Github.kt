@@ -14,6 +14,7 @@ import com.github.ajalt.clikt.core.terminal
 import com.github.ajalt.clikt.parameters.options.default
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.help
+import com.github.ajalt.clikt.parameters.options.multiple
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.types.choice
 import com.github.ajalt.clikt.parameters.types.int
@@ -120,6 +121,7 @@ class Github : CliktCommand() {
         val org by option().default("builderio").help("The primary github organization to filter activity by")
         val team by option().help("Will look at activity by all members of the team")
         val author by option().help("Will look at activity only by this github user")
+        val skipUsers by option("--skip-user", help = "GitHub usernames to skip (comma-separated or repeatable)").multiple()
         val days by option().int().default(30).help("Look at the last N days of activity")
         open val fullDetails by option().flag().help("Fetch more detailed PR data (slower)")
         val json by option().flag().help("Output results in JSON format instead of table")
@@ -143,6 +145,12 @@ class Github : CliktCommand() {
 
         abstract fun runCommand()
 
+        protected fun normalizedSkippedUsers(): Set<String> = skipUsers
+            .flatMap { it.split(",") }
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
         protected suspend fun loadPrs(filterForOrg: Boolean = true): List<UserPrs> {
             return loadPrsInternal(
                 githubApi = githubApi,
@@ -153,7 +161,8 @@ class Github : CliktCommand() {
                 filterForOrg = filterForOrg,
                 fullDetails = fullDetails,
                 fetchReviewsInDetail = fetchReviewsInDetail,
-                fetchCommentsInDetail = fetchCommentsInDetail
+                fetchCommentsInDetail = fetchCommentsInDetail,
+                skipUsers = normalizedSkippedUsers()
             )
         }
 
@@ -168,8 +177,10 @@ class Github : CliktCommand() {
                 fullDetails: Boolean = false,
                 fetchReviewsInDetail: Boolean = false,
                 fetchCommentsInDetail: Boolean = false,
-                includeBodies: Boolean = true
+                includeBodies: Boolean = true,
+                skipUsers: Set<String> = emptySet()
             ): List<UserPrs> {
+                val normalizedSkipped = skipUsers.map { it.lowercase() }.toSet()
                 val today = Clock.System.now().toLocalDateTime(TimeZone.UTC).date
                 val startDate = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date
                     .minus(days, DateTimeUnit.DAY)
@@ -178,19 +189,22 @@ class Github : CliktCommand() {
                     team = team,
                     author = author,
                     startDate = startDate,
-                    endDate = maxOf(today, startDate)
+                    endDate = maxOf(today, startDate),
+                    skipUsers = normalizedSkipped
                 )
-                val allPRs = if (filterForOrg && org != null) {
-                    allResults.filter { pr -> pr.url.lowercase().contains(org.lowercase()) }
-                } else {
-                    allResults
-                }
-                val detailUpdate = if (fullDetails) {
-                    val prDetails = allPRs.chunked(10).flatMap { chunk ->
-                        githubApi.prDetails(chunk, fetchReviewsInDetail, fetchCommentsInDetail, includeBodies).flatMap { req ->
-                            req.data?.values.orEmpty().flatMap { repo -> repo.values.filterNotNull() }
+                val allPRs = allResults
+                    .filterNot { it.user.login.lowercase() in normalizedSkipped }
+                    .let { prs ->
+                        if (filterForOrg && org != null) {
+                            prs.filter { pr -> pr.url.lowercase().contains(org.lowercase()) }
+                        } else {
+                            prs
                         }
-                    }.associateBy { pr -> pr.url }
+                    }
+                val detailUpdate = if (fullDetails) {
+                    val prDetails = githubApi.prDetails(allPRs, fetchReviewsInDetail, fetchCommentsInDetail, includeBodies)
+                        .flatMap { req -> req.data?.values.orEmpty().flatMap { repo -> repo.values.filterNotNull() } }
+                        .associateBy { pr -> pr.url }
                     allPRs.map { it.copy(moreDetails = prDetails[it.htmlUrl]) }
                 } else {
                     allPRs
@@ -214,7 +228,7 @@ class Github : CliktCommand() {
                 loadPrs()
             }
 
-            val stats = Stats.computeReviewStatsForTeam(prs).sortedByDescending { it.prsReviewed }
+            val stats = Stats.computeReviewStatsForTeam(prs, normalizedSkippedUsers()).sortedByDescending { it.prsReviewed }
 
             if (json) {
                 println(jsonSerializer.encodeToString(stats))
@@ -1006,7 +1020,8 @@ object Stats {
         return filteredPrs
     }
 
-    fun computeReviewStatsForTeam(prs: List<UserPrs>): List<ReviewStats> {
+    fun computeReviewStatsForTeam(prs: List<UserPrs>, skipUsers: Set<String> = emptySet()): List<ReviewStats> {
+        val normalizedSkipped = skipUsers.map { it.lowercase() }.toSet()
         val allReviewsByAuthor = prs.flatMap {
             it.prs.flatMap { issue ->
                 issue.moreDetails?.reviews?.nodes?.map { r ->
@@ -1014,21 +1029,24 @@ object Stats {
                 } ?: emptyList()
             }
         }.groupBy { it.first.author }
-        val allCommentsByAuthor = prs.flatMap {
+        // Only inline review thread comments are counted here so this works with includeBodies = false.
+        val allReviewCommentsByAuthor = prs.flatMap {
             it.prs.flatMap { issue ->
-                issue.moreDetails?.allComments()?.map { c ->
+                issue.moreDetails?.reviewThreads?.nodes?.flatMap { it.comments.nodes }?.map { c ->
                     Pair(c, issue)
                 } ?: emptyList()
             }
         }.groupBy { it.first.author }
 
-        val authors = allReviewsByAuthor.keys.toSet() + allCommentsByAuthor.keys.toSet()
+        val authors = allReviewsByAuthor.keys.toSet() + allReviewCommentsByAuthor.keys.toSet()
 
-        return authors.filterNot { excludeBotUsers.contains(it.login) }.map { author ->
+        return authors.filterNot {
+            excludeBotUsers.contains(it.login) || it.login.lowercase() in normalizedSkipped
+        }.map { author ->
             val reviews =
                 allReviewsByAuthor[author]?.filter { it.first.author.login != it.second.user.login } ?: emptyList()
             val comments =
-                allCommentsByAuthor[author]?.filter { it.first.author.login != it.second.user.login && it.first.bodyText.isNotBlank() }
+                allReviewCommentsByAuthor[author]?.filter { it.first.author.login != it.second.user.login }
                     ?: emptyList()
 
             ReviewStats(
